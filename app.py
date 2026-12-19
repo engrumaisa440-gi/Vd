@@ -732,15 +732,14 @@ def render_results(
     st.divider()
     st.header(data.get("title", "Concept Breakdown"))
 
-    tab_exp, tab_map, tab_steps, tab_ex, tab_sim, tab_quiz, tab_chat = st.tabs(
+    tab_exp, tab_map, tab_steps, tab_ex, tab_sim, tab_quiz = st.tabs(
         [
-            "Simplified Explanation",
-            "Concept Map & Diagram",
+            "Explanation",
+            "Concept Map",
             "Step-by-Step",
-            "Real-World Examples",
-            "Interactive Simulation",
-            "Quiz & Assessment",
-            "Ask AI Tutor (Q&A)",
+            "Examples",
+            "Simulation",
+            "Quiz",
         ]
     )
 
@@ -869,56 +868,58 @@ def render_results(
                         )
                 st.metric("Your Score", f"{score} / {len(questions)}")
 
-    with tab_chat:
-        st.write(
-            f"Have a doubt about **{data.get('title', 'this concept')}**? "
-            f"Ask follow-up questions in **{language}**."
-        )
+    # Always-visible Interactive AI Tutor Chat below the tabs
+    st.divider()
+    st.subheader("Ask Follow-Up Questions (AI Tutor Chat)")
+    st.write(
+    f"Have a doubt about **{data.get('title', 'this concept')}**? "
+    f"Ask follow-up questions in **{language}**."
+    )
 
-        # Quick starter buttons
-        qcol1, qcol2, qcol3, qcol4 = st.columns([1, 1, 1, 0.7])
-        with qcol1:
-            if st.button("Explain even simpler", use_container_width=True, key="qa_simpler"):
-                submit_tutor_question(
-                    "Explain this concept even more simply using a very short example.",
-                    data, api_key, text_model_id, language, level
-                )
-        with qcol2:
-            if st.button("Another example", use_container_width=True, key="qa_example"):
-                submit_tutor_question(
-                    "Give me one more relatable real-world example of this concept.",
-                    data, api_key, text_model_id, language, level
-                )
-        with qcol3:
-            if st.button("Ask me a question", use_container_width=True, key="qa_challenge"):
-                submit_tutor_question(
-                    "Ask me one short practice question to test my understanding (wait for my answer).",
-                    data, api_key, text_model_id, language, level
-                )
-        with qcol4:
-            if st.button("Clear chat", use_container_width=True, key="qa_clear"):
-                st.session_state["tutor_messages"] = []
-                st.rerun()
-
-        # Display chat messages
-        for msg in st.session_state.get("tutor_messages", []):
-            with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
-
-        # Follow-up input box (form avoids tab-reset quirks inside st.tabs)
-        with st.form("tutor_question_form", clear_on_submit=True):
-            follow_up = st.text_input(
-                "Ask a follow-up question",
-                placeholder="e.g., Why does step 2 happen? / Yeh process kaise start hota hai?",
-                label_visibility="collapsed",
-            )
-            ask_clicked = st.form_submit_button("Ask Tutor", type="primary")
-
-        if ask_clicked and follow_up.strip():
+    # Quick starter buttons
+    qcol1, qcol2, qcol3, qcol4 = st.columns([1, 1, 1, 0.7])
+    with qcol1:
+        if st.button("Explain even simpler", use_container_width=True, key="qa_simpler"):
             submit_tutor_question(
-                follow_up.strip(), data, api_key, text_model_id, language, level
+                "Explain this concept even more simply using a very short example.",
+                data, api_key, text_model_id, language, level
             )
+    with qcol2:
+        if st.button("Another example", use_container_width=True, key="qa_example"):
+            submit_tutor_question(
+                "Give me one more relatable real-world example of this concept.",
+                data, api_key, text_model_id, language, level
+            )
+    with qcol3:
+        if st.button("Ask me a question", use_container_width=True, key="qa_challenge"):
+            submit_tutor_question(
+                "Ask me one short practice question to test my understanding (wait for my answer).",
+                data, api_key, text_model_id, language, level
+            )
+    with qcol4:
+        if st.button("Clear chat", use_container_width=True, key="qa_clear"):
+            st.session_state["tutor_messages"] = []
             st.rerun()
+
+    # Display chat messages
+    for msg in st.session_state.get("tutor_messages", []):
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+
+    # Follow-up input box (form avoids tab-reset quirks inside st.tabs)
+    with st.form("tutor_question_form", clear_on_submit=True):
+        follow_up = st.text_input(
+            "Ask a follow-up question",
+            placeholder="e.g., Why does step 2 happen? / Yeh process kaise start hota hai?",
+            label_visibility="collapsed",
+        )
+        ask_clicked = st.form_submit_button("Ask Tutor", type="primary")
+
+    if ask_clicked and follow_up.strip():
+        submit_tutor_question(
+            follow_up.strip(), data, api_key, text_model_id, language, level
+        )
+        st.rerun()
 
     st.divider()
     dl1, dl2 = st.columns(2)
