@@ -17,7 +17,7 @@ load_dotenv()
 
 st.set_page_config(
     page_title="AI Visual Concept Deconstructor",
-    page_icon="🧠",
+    page_icon=":material/psychology:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -193,6 +193,16 @@ def strip_html_fences(raw_text: str) -> str:
     return cleaned.strip()
 
 
+def sanitize_ascii(text: str) -> str:
+    """Remove non-ASCII characters such as emojis if an ASCII-only codec fails."""
+    return text.encode("ascii", "ignore").decode("ascii")
+
+
+def clean_api_key(raw_key: str) -> str:
+    """Strip whitespace and accidental non-ASCII characters from the Groq API key."""
+    return sanitize_ascii(raw_key or "").strip()
+
+
 def call_groq_deconstruct(
     api_key: str,
     model_id: str,
@@ -202,7 +212,7 @@ def call_groq_deconstruct(
     base64_image: Optional[str] = None,
     temperature: float = 0.3,
 ) -> Dict[str, Any]:
-    client = Groq(api_key=api_key)
+    client = Groq(api_key=clean_api_key(api_key))
     system_prompt = build_core_system_prompt(language, level)
 
     if base64_image:
@@ -224,16 +234,39 @@ def call_groq_deconstruct(
         user_content = f"Deconstruct this concept / content:\n\n{text_input.strip()}"
         selected_model = model_id
 
-    completion = client.chat.completions.create(
-        model=selected_model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=temperature,
-        max_completion_tokens=2600,
-        response_format={"type": "json_object"},
-    )
+    try:
+        completion = client.chat.completions.create(
+            model=selected_model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=temperature,
+            max_completion_tokens=2600,
+            response_format={"type": "json_object"},
+        )
+    except UnicodeEncodeError:
+        safe_system = sanitize_ascii(system_prompt)
+        if base64_image:
+            safe_user: Any = [
+                {
+                    "type": "text",
+                    "text": sanitize_ascii(user_content[0]["text"]),
+                },
+                user_content[1],
+            ]
+        else:
+            safe_user = sanitize_ascii(str(user_content))
+        completion = client.chat.completions.create(
+            model=selected_model,
+            messages=[
+                {"role": "system", "content": safe_system},
+                {"role": "user", "content": safe_user},
+            ],
+            temperature=temperature,
+            max_completion_tokens=2600,
+            response_format={"type": "json_object"},
+        )
     content = completion.choices[0].message.content or "{}"
     return extract_json_object(content)
 
@@ -247,7 +280,7 @@ def call_groq_simulation(
     language: str,
     level: str,
 ) -> str:
-    client = Groq(api_key=api_key)
+    client = Groq(api_key=clean_api_key(api_key))
     steps_text = "\n".join(
         f"{s.get('step_number', i+1)}. {s.get('title', '')}: {s.get('explanation', '')}"
         for i, s in enumerate(steps)
@@ -259,15 +292,27 @@ def call_groq_simulation(
         "Build one clean, interactive HTML/CSS/JS simulation to help the student play with and understand this concept."
     )
 
-    completion = client.chat.completions.create(
-        model=model_id,
-        messages=[
-            {"role": "system", "content": build_simulation_system_prompt(language, level)},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.4,
-        max_completion_tokens=3000,
-    )
+    sim_system = build_simulation_system_prompt(language, level)
+    try:
+        completion = client.chat.completions.create(
+            model=model_id,
+            messages=[
+                {"role": "system", "content": sim_system},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.4,
+            max_completion_tokens=3000,
+        )
+    except UnicodeEncodeError:
+        completion = client.chat.completions.create(
+            model=model_id,
+            messages=[
+                {"role": "system", "content": sanitize_ascii(sim_system)},
+                {"role": "user", "content": sanitize_ascii(user_prompt)},
+            ],
+            temperature=0.4,
+            max_completion_tokens=3000,
+        )
     return strip_html_fences(completion.choices[0].message.content or "")
 
 
@@ -370,7 +415,7 @@ def build_markdown_export(data: Dict[str, Any]) -> str:
     ]
     for step in data.get("step_by_step", []):
         lines.append(
-            f"{step.get('step_number', '-')}. **{step.get('title', '')}** — {step.get('explanation', '')}"
+            f"{step.get('step_number', '-')}. **{step.get('title', '')}** - {step.get('explanation', '')}"
         )
 
     lines += ["", "## 4. Real-World Examples"]
@@ -387,7 +432,7 @@ def build_markdown_export(data: Dict[str, Any]) -> str:
             lines.append(f"- {chr(65 + oi)}) {opt}")
         ans_idx = int(q.get("answer_index", 0))
         ans_letter = chr(65 + ans_idx) if 0 <= ans_idx < len(opts) else "A"
-        lines.append(f"*Answer: {ans_letter} — {q.get('explanation', '')}*")
+        lines.append(f"*Answer: {ans_letter} - {q.get('explanation', '')}*")
         lines.append("")
 
     return "\n".join(lines)
@@ -398,11 +443,16 @@ def handle_groq_error(exc: Exception) -> None:
         st.error("Invalid Groq API key. Double-check your key at console.groq.com/keys.")
     elif isinstance(exc, RateLimitError):
         st.error(
-            "Groq free-tier rate limit hit (HTTP 429). Wait 15–30 seconds and try again, "
+            "Groq free-tier rate limit hit (HTTP 429). Wait 15-30 seconds and try again, "
             "or switch to GPT-OSS 20B in the sidebar."
         )
     elif isinstance(exc, APIStatusError):
         st.error(f"Groq API error ({exc.status_code}): {exc.message}")
+    elif isinstance(exc, UnicodeEncodeError):
+        st.error(
+            "Text encoding error: your input or API key contained an emoji or unsupported "
+            "character. Remove emojis and try again."
+        )
     elif isinstance(exc, json.JSONDecodeError):
         st.error("The model returned malformed JSON. Please click Deconstruct again.")
     else:
@@ -544,7 +594,7 @@ def render_results(
                     picked = user_answers[idx]
                     if picked == correct_idx:
                         score += 1
-                        st.success(f"Q{idx + 1}: Correct! — {q.get('explanation', '')}")
+                        st.success(f"Q{idx + 1}: Correct! - {q.get('explanation', '')}")
                     elif picked is None:
                         st.warning(
                             f"Q{idx + 1}: Not answered. Correct answer: **{correct_text}**. "
@@ -581,7 +631,7 @@ def main() -> None:
     st.title("AI Visual Concept Deconstructor")
     st.caption(
         "Turn any topic, paragraph, image, or PDF into simplified explanations, concept maps, "
-        "step-by-step breakdowns, real-world examples, interactive simulations, and quizzes — "
+        "step-by-step breakdowns, real-world examples, interactive simulations, and quizzes - "
         "in English or Roman Urdu."
     )
 
