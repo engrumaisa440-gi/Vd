@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+from collections import deque
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
@@ -67,7 +68,13 @@ Respond ONLY with a valid JSON object matching this exact schema (keep JSON keys
   }},
   "concept_map": {{
     "description": "1-2 sentence overview of how the ideas connect",
-    "mermaid": "Valid Mermaid.js flowchart TD code using simple alphanumeric node IDs (A, B, C) and double-quoted short labels without special HTML/quotes inside labels. Example: flowchart TD\\n    A[\\"Main Concept\\"] --> B[\\"Part 1\\"]\\n    A --> C[\\"Part 2\\"]"
+    "nodes": [
+      {{"id": "N1", "label": "Main Concept", "detail": "1 short sentence explaining this node"}},
+      {{"id": "N2", "label": "Sub Concept", "detail": "1 short sentence explaining this node"}}
+    ],
+    "edges": [
+      {{"from": "N1", "to": "N2", "label": "short relation"}}
+    ]
   }},
   "step_by_step": [
     {{
@@ -95,7 +102,8 @@ Respond ONLY with a valid JSON object matching this exact schema (keep JSON keys
 
 Rules:
 - Include 3 to 5 items in key_terms.
-- Make the Mermaid diagram valid `flowchart TD` syntax with 5 to 9 connected nodes. Keep labels short and wrap every label in double quotes. Never use parentheses or nested quotes inside labels.
+- Include 5 to 8 nodes in concept_map.nodes (first node N1 must be the main root concept). Keep every node label under 24 characters and detail concise.
+- Include connected directed edges in concept_map.edges using only node IDs defined in concept_map.nodes. Keep edge labels under 18 characters.
 - Include 4 to 6 items in step_by_step.
 - Include 3 concrete items in real_world_examples.
 - Include 4 multiple-choice questions in quiz, each with exactly 4 options and an integer `answer_index` from 0 to 3.
@@ -112,6 +120,29 @@ Language requirement for all visible UI labels and short instructions: {lang_ins
 
 Output ONLY raw HTML starting with `<!DOCTYPE html>` and ending with `</html>`.
 Do NOT wrap in markdown code fences. Do NOT include any external CDN links, external images, or external scripts. Use clean light/neutral styling with clear contrast, large readable fonts, a max width of 100%, and zero console errors."""
+
+
+def build_tutor_system_prompt(data: Dict[str, Any], language: str, level: str) -> str:
+    lang_instruction = LANGUAGES[language]
+    title = data.get("title", "this concept")
+    simp = data.get("simplified_explanation", {})
+    summary = simp.get("detailed_explanation", "")
+    steps = "; ".join(
+        f"Step {s.get('step_number', i+1)}: {s.get('title', '')}"
+        for i, s in enumerate(data.get("step_by_step", []))
+    )
+    terms = ", ".join(t.get("term", "") for t in simp.get("key_terms", []))
+    return (
+        f"You are a friendly, patient AI tutor helping a **{level}** student understand "
+        f"'{title}'.\n"
+        f"Context summary: {summary}\n"
+        f"Steps covered: {steps}\n"
+        f"Key terms: {terms}\n\n"
+        f"Language requirement: {lang_instruction}\n"
+        "Give clear, concise, encouraging answers (under 180 words unless the student asks for depth). "
+        "Use short examples or analogies when helpful, and end occasionally with a quick check-in question "
+        "to keep the student actively engaged."
+    )
 
 
 def get_api_key() -> str:
@@ -316,11 +347,197 @@ def call_groq_simulation(
     return strip_html_fences(completion.choices[0].message.content or "")
 
 
-def render_mermaid_diagram(mermaid_code: str, height: int = 440) -> None:
-    """Render a Mermaid.js concept map inside Streamlit without needing Graphviz binaries."""
-    safe_json = json.dumps(mermaid_code.strip())
-    escaped_fallback = html.escape(mermaid_code.strip())
-    viewer_html = f"""<!DOCTYPE html>
+def call_groq_tutor(
+    api_key: str,
+    model_id: str,
+    data: Dict[str, Any],
+    chat_history: List[Dict[str, str]],
+    language: str,
+    level: str,
+) -> str:
+    """Answer student follow-up questions using a compact window of chat history."""
+    client = Groq(api_key=clean_api_key(api_key))
+    system_prompt = build_tutor_system_prompt(data, language, level)
+    # Keep last 6 messages to stay comfortably within Groq free-tier TPM limits
+    recent = chat_history[-6:]
+    messages = [{"role": "system", "content": system_prompt}] + recent
+
+    try:
+        completion = client.chat.completions.create(
+            model=model_id,
+            messages=messages,
+            temperature=0.5,
+            max_completion_tokens=600,
+        )
+    except UnicodeEncodeError:
+        safe_msgs = [
+            {"role": m["role"], "content": sanitize_ascii(m["content"])}
+            for m in messages
+        ]
+        completion = client.chat.completions.create(
+            model=model_id,
+            messages=safe_msgs,
+            temperature=0.5,
+            max_completion_tokens=600,
+        )
+    return (completion.choices[0].message.content or "").strip()
+
+
+def build_mermaid_from_graph(cmap: Dict[str, Any]) -> str:
+    """Generate clean Mermaid code from nodes/edges for optional export."""
+    if cmap.get("mermaid"):
+        return str(cmap["mermaid"]).strip()
+    nodes = cmap.get("nodes", [])
+    edges = cmap.get("edges", [])
+    if not nodes:
+        return ""
+    lines = ["flowchart TD"]
+    for n in nodes:
+        nid = re.sub(r"[^A-Za-z0-9_]", "", str(n.get("id", "N"))) or "N"
+        lbl = str(n.get("label", "")).replace('"', "'")
+        lines.append(f'    {nid}["{lbl}"]')
+    for e in edges:
+        src = re.sub(r"[^A-Za-z0-9_]", "", str(e.get("from", "")))
+        dst = re.sub(r"[^A-Za-z0-9_]", "", str(e.get("to", "")))
+        lbl = str(e.get("label", "")).replace('"', "'").strip()
+        if src and dst:
+            if lbl:
+                lines.append(f'    {src} -->|"{lbl}"| {dst}')
+            else:
+                lines.append(f"    {src} --> {dst}")
+    return "\n".join(lines)
+
+
+def render_instant_concept_map(cmap: Dict[str, Any], height: int = 430) -> None:
+    """Render an instant, zero-CDN interactive SVG concept map with clickable nodes."""
+    raw_nodes = cmap.get("nodes", [])
+    raw_edges = cmap.get("edges", [])
+
+    # Fallback: if an older cached result only has Mermaid text, parse simple edges
+    if not raw_nodes and cmap.get("mermaid"):
+        st.code(cmap["mermaid"], language="mermaid")
+        return
+
+    nodes_by_id: Dict[str, Dict[str, str]] = {}
+    order: List[str] = []
+    for i, n in enumerate(raw_nodes):
+        nid = str(n.get("id") or f"N{i+1}")
+        label = str(n.get("label") or nid)
+        detail = str(n.get("detail") or "")
+        nodes_by_id[nid] = {"id": nid, "label": label, "detail": detail}
+        order.append(nid)
+
+    if not order:
+        st.warning("No concept map nodes were returned. Try regenerating.")
+        return
+
+    # Filter valid edges
+    edges: List[Dict[str, str]] = []
+    adj: Dict[str, List[str]] = {nid: [] for nid in order}
+    for e in raw_edges:
+        src = str(e.get("from", ""))
+        dst = str(e.get("to", ""))
+        if src in nodes_by_id and dst in nodes_by_id and src != dst:
+            edges.append({"from": src, "to": dst, "label": str(e.get("label", ""))})
+            adj[src].append(dst)
+
+    # Assign hierarchical levels via BFS starting at root
+    levels: Dict[str, int] = {order[0]: 0}
+    queue = deque([order[0]])
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, []):
+            if nxt not in levels:
+                levels[nxt] = levels[cur] + 1
+                queue.append(nxt)
+    # Place any disconnected nodes on level 1
+    for nid in order:
+        if nid not in levels:
+            levels[nid] = 1
+
+    # Group nodes by level
+    layers: Dict[int, List[str]] = {}
+    for nid in order:
+        lvl = levels[nid]
+        layers.setdefault(lvl, []).append(nid)
+
+    max_layer_count = max(len(v) for v in layers.values())
+    num_layers = max(layers.keys()) + 1
+
+    box_w = 175
+    box_h = 54
+    h_gap = 46
+    v_gap = 68
+    pad_x = 36
+    pad_y = 28
+
+    svg_w = max(720, max_layer_count * box_w + (max_layer_count - 1) * h_gap + pad_x * 2)
+    svg_h = max(250, num_layers * box_h + (num_layers - 1) * v_gap + pad_y * 2)
+
+    positions: Dict[str, tuple[float, float]] = {}
+    for lvl in sorted(layers.keys()):
+        row = layers[lvl]
+        row_w = len(row) * box_w + (len(row) - 1) * h_gap
+        start_x = (svg_w - row_w) / 2.0
+        y = pad_y + lvl * (box_h + v_gap)
+        for idx, nid in enumerate(row):
+            x = start_x + idx * (box_w + h_gap)
+            positions[nid] = (x, y)
+
+    palette = ["#0F172A", "#0F766E", "#1D4ED8", "#EA580C", "#4338CA"]
+
+    svg_edges = []
+    for e in edges:
+        x1, y1 = positions[e["from"]]
+        x2, y2 = positions[e["to"]]
+        sx, sy = x1 + box_w / 2, y1 + box_h
+        tx, ty = x2 + box_w / 2, y2
+        if levels[e["to"]] <= levels[e["from"]]:
+            sy = y1 + box_h / 2
+            ty = y2 + box_h / 2
+            mid_y = sy
+        else:
+            mid_y = (sy + ty) / 2
+        path_d = f"M {sx:.1f} {sy:.1f} C {sx:.1f} {mid_y:.1f}, {tx:.1f} {mid_y:.1f}, {tx:.1f} {ty:.1f}"
+        svg_edges.append(
+            f'<path d="{path_d}" fill="none" stroke="#64748B" stroke-width="2" marker-end="url(#arrow)" />'
+        )
+        if e["label"]:
+            lx = (sx + tx) / 2
+            ly = mid_y - 4
+            lbl_esc = html.escape(e["label"][:22])
+            svg_edges.append(
+                f'<rect x="{lx - 46:.1f}" y="{ly - 11:.1f}" width="92" height="16" rx="6" fill="#F8FAFC" opacity="0.92" />'
+                f'<text x="{lx:.1f}" y="{ly + 1:.1f}" text-anchor="middle" font-size="10.5" fill="#334155" font-weight="600">{lbl_esc}</text>'
+            )
+
+    svg_nodes = []
+    details_map: Dict[str, Dict[str, str]] = {}
+    for nid in order:
+        x, y = positions[nid]
+        node = nodes_by_id[nid]
+        color = palette[levels[nid] % len(palette)]
+        label_text = node["label"]
+        if len(label_text) > 22:
+            label_text = label_text[:20] + ".."
+        label_esc = html.escape(label_text)
+        nid_js = html.escape(nid, quote=True)
+        details_map[nid] = {
+            "label": node["label"],
+            "detail": node["detail"] or "Click other nodes to explore how this concept connects.",
+        }
+        svg_nodes.append(
+            f'<g class="node-group" data-id="{nid_js}" style="cursor:pointer;">'
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{box_w}" height="{box_h}" rx="12" '
+            f'fill="{color}" stroke="#FFFFFF" stroke-width="2" />'
+            f'<text x="{x + box_w/2:.1f}" y="{y + box_h/2 + 4:.1f}" text-anchor="middle" '
+            f'font-size="12.5" font-weight="600" fill="#FFFFFF">{label_esc}</text>'
+            f"</g>"
+        )
+
+    details_json = json.dumps(details_map)
+    default_id = json.dumps(order[0])
+    svg_html = f"""<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8" />
@@ -328,59 +545,75 @@ def render_mermaid_diagram(mermaid_code: str, height: int = 440) -> None:
     body {{
       font-family: system-ui, -apple-system, sans-serif;
       margin: 0;
-      padding: 16px;
+      padding: 10px;
       background: #f8fafc;
       color: #0f172a;
-      display: flex;
-      justify-content: center;
-      align-items: flex-start;
-      min-height: 100vh;
       box-sizing: border-box;
     }}
-    #diagram-box {{
-      width: 100%;
+    .wrap {{
       background: #ffffff;
       border: 1px solid #e2e8f0;
       border-radius: 12px;
-      padding: 16px;
-      overflow: auto;
-      text-align: center;
-      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
-    }}
-    .error-msg {{
-      color: #991b1b;
-      background: #fef2f2;
-      border: 1px solid #fecaca;
-      border-radius: 8px;
       padding: 12px;
+      overflow-x: auto;
+      text-align: center;
+    }}
+    .detail-bar {{
+      margin-top: 10px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      color: #1e3a8a;
       text-align: left;
-      font-size: 13px;
-      white-space: pre-wrap;
+    }}
+    .node-group:hover rect {{
+      filter: brightness(1.12);
+    }}
+    .hint {{
+      font-size: 11.5px;
+      color: #64748b;
+      margin-bottom: 6px;
+      text-align: left;
     }}
   </style>
 </head>
 <body>
-  <div id="diagram-box">Rendering concept map...</div>
-  <script type="module">
-    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-    const box = document.getElementById('diagram-box');
-    const code = {safe_json};
-    mermaid.initialize({{
-      startOnLoad: false,
-      theme: 'default',
-      securityLevel: 'strict',
-      flowchart: {{ useMaxWidth: true, htmlLabels: false, curve: 'basis' }}
-    }});
-    try {{
-      const {{ svg }} = await mermaid.render('concept-map-svg', code);
-      box.innerHTML = svg;
-    }} catch (err) {{
-      box.innerHTML = '<div class="error-msg"><strong>Diagram syntax notice:</strong> Could not auto-render this Mermaid code. Copy the source below into mermaid.live to tweak it.<br><br>{escaped_fallback}</div>';
+  <div class="hint">Interactive concept map (instant render) - click any node to see its explanation:</div>
+  <div class="wrap">
+    <svg viewBox="0 0 {svg_w} {svg_h}" width="100%" style="max-width:{svg_w}px;height:auto;">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748B" />
+        </marker>
+      </defs>
+      {"".join(svg_edges)}
+      {"".join(svg_nodes)}
+    </svg>
+  </div>
+  <div class="detail-bar" id="detail-bar"></div>
+  <script>
+    const DETAILS = {details_json};
+    const bar = document.getElementById('detail-bar');
+    function showNode(id) {{
+      const info = DETAILS[id];
+      if (!info) return;
+      bar.innerHTML = '';
+      const strong = document.createElement('strong');
+      strong.textContent = info.label + ': ';
+      bar.appendChild(strong);
+      bar.appendChild(document.createTextNode(info.detail));
     }}
+    document.querySelectorAll('.node-group').forEach(g => {{
+      g.addEventListener('click', () => showNode(g.getAttribute('data-id')));
+    }});
+    showNode({default_id});
   </script>
 </body>
 </html>"""
-    components.html(viewer_html, height=height, scrolling=True)
+    components.html(svg_html, height=height, scrolling=True)
 
 
 def build_markdown_export(data: Dict[str, Any]) -> str:
@@ -402,13 +635,14 @@ def build_markdown_export(data: Dict[str, Any]) -> str:
         lines.append(f"- **{item.get('term', '')}:** {item.get('meaning', '')}")
 
     cmap = data.get("concept_map", {})
+    mermaid_text = build_mermaid_from_graph(cmap)
     lines += [
         "",
         "## 2. Concept Map (Mermaid)",
         cmap.get("description", ""),
         "",
         "```mermaid",
-        cmap.get("mermaid", ""),
+        mermaid_text,
         "```",
         "",
         "## 3. Step-by-Step Breakdown",
@@ -459,6 +693,35 @@ def handle_groq_error(exc: Exception) -> None:
         st.error(f"Unexpected error: {exc}")
 
 
+def submit_tutor_question(
+    question_text: str,
+    data: Dict[str, Any],
+    api_key: str,
+    text_model_id: str,
+    language: str,
+    level: str,
+) -> None:
+    if not api_key.strip():
+        st.warning("Please enter your Groq API key in the sidebar.")
+        return
+    history = st.session_state.setdefault("tutor_messages", [])
+    history.append({"role": "user", "content": question_text})
+    with st.spinner("Thinking..."):
+        try:
+            reply = call_groq_tutor(
+                api_key=api_key.strip(),
+                model_id=text_model_id,
+                data=data,
+                chat_history=history,
+                language=language,
+                level=level,
+            )
+            history.append({"role": "assistant", "content": reply})
+        except Exception as exc:
+            history.pop()
+            handle_groq_error(exc)
+
+
 def render_results(
     data: Dict[str, Any],
     api_key: str,
@@ -469,7 +732,7 @@ def render_results(
     st.divider()
     st.header(data.get("title", "Concept Breakdown"))
 
-    tab_exp, tab_map, tab_steps, tab_ex, tab_sim, tab_quiz = st.tabs(
+    tab_exp, tab_map, tab_steps, tab_ex, tab_sim, tab_quiz, tab_chat = st.tabs(
         [
             "Simplified Explanation",
             "Concept Map & Diagram",
@@ -477,6 +740,7 @@ def render_results(
             "Real-World Examples",
             "Interactive Simulation",
             "Quiz & Assessment",
+            "Ask AI Tutor (Q&A)",
         ]
     )
 
@@ -496,13 +760,11 @@ def render_results(
         cmap = data.get("concept_map", {})
         if cmap.get("description"):
             st.write(cmap["description"])
-        mermaid_code = cmap.get("mermaid", "").strip()
+        render_instant_concept_map(cmap, height=440)
+        mermaid_code = build_mermaid_from_graph(cmap)
         if mermaid_code:
-            render_mermaid_diagram(mermaid_code, height=460)
             with st.expander("View / Copy Mermaid Diagram Code"):
                 st.code(mermaid_code, language="mermaid")
-        else:
-            st.warning("No concept map code was returned. Try regenerating.")
 
     with tab_steps:
         steps = data.get("step_by_step", [])
@@ -607,6 +869,57 @@ def render_results(
                         )
                 st.metric("Your Score", f"{score} / {len(questions)}")
 
+    with tab_chat:
+        st.write(
+            f"Have a doubt about **{data.get('title', 'this concept')}**? "
+            f"Ask follow-up questions in **{language}**."
+        )
+
+        # Quick starter buttons
+        qcol1, qcol2, qcol3, qcol4 = st.columns([1, 1, 1, 0.7])
+        with qcol1:
+            if st.button("Explain even simpler", use_container_width=True, key="qa_simpler"):
+                submit_tutor_question(
+                    "Explain this concept even more simply using a very short example.",
+                    data, api_key, text_model_id, language, level
+                )
+        with qcol2:
+            if st.button("Another example", use_container_width=True, key="qa_example"):
+                submit_tutor_question(
+                    "Give me one more relatable real-world example of this concept.",
+                    data, api_key, text_model_id, language, level
+                )
+        with qcol3:
+            if st.button("Ask me a question", use_container_width=True, key="qa_challenge"):
+                submit_tutor_question(
+                    "Ask me one short practice question to test my understanding (wait for my answer).",
+                    data, api_key, text_model_id, language, level
+                )
+        with qcol4:
+            if st.button("Clear chat", use_container_width=True, key="qa_clear"):
+                st.session_state["tutor_messages"] = []
+                st.rerun()
+
+        # Display chat messages
+        for msg in st.session_state.get("tutor_messages", []):
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        # Follow-up input box (form avoids tab-reset quirks inside st.tabs)
+        with st.form("tutor_question_form", clear_on_submit=True):
+            follow_up = st.text_input(
+                "Ask a follow-up question",
+                placeholder="e.g., Why does step 2 happen? / Yeh process kaise start hota hai?",
+                label_visibility="collapsed",
+            )
+            ask_clicked = st.form_submit_button("Ask Tutor", type="primary")
+
+        if ask_clicked and follow_up.strip():
+            submit_tutor_question(
+                follow_up.strip(), data, api_key, text_model_id, language, level
+            )
+            st.rerun()
+
     st.divider()
     dl1, dl2 = st.columns(2)
     with dl1:
@@ -630,8 +943,8 @@ def render_results(
 def main() -> None:
     st.title("AI Visual Concept Deconstructor")
     st.caption(
-        "Turn any topic, paragraph, image, or PDF into simplified explanations, concept maps, "
-        "step-by-step breakdowns, real-world examples, interactive simulations, and quizzes - "
+        "Turn any topic, paragraph, image, or PDF into simplified explanations, instant concept maps, "
+        "step-by-step breakdowns, real-world examples, interactive simulations, quizzes, and Q&A tutor chat - "
         "in English or Roman Urdu."
     )
 
@@ -653,7 +966,7 @@ def main() -> None:
         st.divider()
         st.markdown(
             f"**Active Groq Free-Tier Models**\n"
-            f"- Text & PDF: `{text_model_id}`\n"
+            f"- Text, PDF & Tutor Chat: `{text_model_id}`\n"
             f"- Image Vision: `{VISION_MODEL}`\n\n"
             "Get a free API key (no card required) at "
             "[console.groq.com/keys](https://console.groq.com/keys)."
@@ -737,8 +1050,9 @@ def main() -> None:
                         "language": language,
                         "level": level,
                     }
-                    # Clear previous simulation and quiz selections for fresh results
+                    # Reset dependent views for fresh concept
                     st.session_state.pop("simulation_html", None)
+                    st.session_state["tutor_messages"] = []
                     for k in list(st.session_state.keys()):
                         if k.startswith("quiz_q_"):
                             del st.session_state[k]
